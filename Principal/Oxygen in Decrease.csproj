@@ -14,6 +14,8 @@
 
   <ItemGroup>
     <None Update="Assets\game_atlas.png" CopyToOutputDirectory="PreserveNewest" TargetPath="Assets\game_atlas.png" />
+    <None Update="Assets\scenario_*.png" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Audio\*.wav" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

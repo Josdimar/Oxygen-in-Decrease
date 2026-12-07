@@ -8,6 +8,8 @@ namespace OxygenInDecrease.Models
     {
         /// <summary>Nombre del lugar encontrado.</summary>
         public string Name { get; init; } = "";
+        /// <summary>Indica que esta sala es un compartimento oculto y no un alijo común.</summary>
+        public bool IsSecretRoom { get; init; }
         /// <summary>Texto narrativo que describe la sala y las opciones de respuesta.</summary>
         public string Description { get; init; } = "";
         /// <summary>Enemigos que siguen activos en el encuentro.</summary>

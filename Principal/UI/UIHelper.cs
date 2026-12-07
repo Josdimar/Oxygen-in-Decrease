@@ -2,6 +2,7 @@
 using System.Numerics;
 using System.Collections.Generic;
 using Raylib_cs;
+using OxygenInDecrease.Systems;
 
 namespace OxygenInDecrease.UI
 {
@@ -14,6 +15,8 @@ namespace OxygenInDecrease.UI
         private static Vector2 _pendingTooltipPosition;
         /// <summary>Impide que un elemento de baja prioridad reemplace una ayuda más relevante.</summary>
         private static int _pendingTooltipPriority;
+        /// <summary>Reproduce el efecto de confirmación común a todos los botones.</summary>
+        private static AudioManager? _audioManager;
 
         /// <summary>Escala de fuente y diseño según la altura de ventana, limitada para conservar legibilidad.</summary>
         public static float Scale => Math.Clamp(Raylib.GetScreenHeight() / 600f, 0.8f, 2.2f);
@@ -28,6 +31,10 @@ namespace OxygenInDecrease.UI
         /// <summary>Mide el texto con el mismo tamaño escalado que <see cref="DrawText"/>.</summary>
         public static int MeasureText(string text, int baseSize) =>
             Raylib.MeasureText(text, FontSize(baseSize));
+
+        /// <summary>Conecta el reproductor común de efectos de interfaz.</summary>
+        public static void SetAudioManager(AudioManager audioManager) =>
+            _audioManager = audioManager;
 
         /// <summary>Dibuja un botón pulsable sin ayuda emergente.</summary>
         public static bool DrawButton(Rectangle rect, string text, Color baseColor)
@@ -61,7 +68,10 @@ namespace OxygenInDecrease.UI
             if (isHovered && !string.IsNullOrWhiteSpace(tooltip))
                 RegisterTooltip(tooltip, mouse, 1);
 
-            return isHovered && Raylib.IsMouseButtonPressed(MouseButton.Left);
+            bool isClicked = isHovered && Raylib.IsMouseButtonPressed(MouseButton.Left);
+            if (isClicked)
+                _audioManager?.PlayEffect(AudioEffect.UiClick);
+            return isClicked;
         }
 
         /// <summary>Dibuja una barra porcentual y muestra su explicación al pasar el cursor.</summary>

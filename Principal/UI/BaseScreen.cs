@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Raylib_cs;
 using OxygenInDecrease.Core;
@@ -66,6 +67,10 @@ namespace OxygenInDecrease.UI
         private readonly BaseFurnitureSystem _furnitureSystem;
         /// <summary>Acción que abandona la partida y vuelve al menú principal.</summary>
         private readonly Action _returnToMenu;
+        /// <summary>Guarda los resultados de las partidas terminadas.</summary>
+        private readonly LeaderboardStore _leaderboardStore;
+        /// <summary>Controla las bandas sonoras, alarmas y efectos de esta partida.</summary>
+        private readonly AudioManager _audioManager;
         /// <summary>Vista seleccionada para el panel izquierdo.</summary>
         private View _view = View.Base;
         /// <summary>Indica si el menú de pausa está abierto.</summary>
@@ -88,6 +93,24 @@ namespace OxygenInDecrease.UI
         private string _lootQuantityText = "0";
         /// <summary>Indica si el campo numérico del alijo tiene el foco del teclado.</summary>
         private bool _isEditingLootQuantity;
+        /// <summary>Objeto seleccionado para descartar desde el inventario.</summary>
+        private ResourceItem? _discardingItem;
+        /// <summary>Cantidad exacta que se descartará del inventario.</summary>
+        private string _discardQuantityText = "1";
+        /// <summary>Indica si el campo de cantidad de descarte tiene el foco del teclado.</summary>
+        private bool _isEditingDiscardQuantity;
+        /// <summary>Elige una ilustración de alijo y la conserva mientras permanezca en esa sala.</summary>
+        private readonly Random _backgroundRandom = new();
+        private RoomEncounter? _lootBackgroundRoom;
+        private ScenarioBackground _lootRoomBackground = ScenarioBackground.LootCacheA;
+        /// <summary>Nombre escrito por el jugador al terminar la partida.</summary>
+        private string _leaderboardPlayerName = "";
+        /// <summary>Impide registrar más de una vez la misma partida.</summary>
+        private bool _leaderboardSubmitted;
+        /// <summary>Error de disco que se muestra si no se puede guardar el resultado.</summary>
+        private string? _leaderboardSaveError;
+        /// <summary>Impide reproducir más de una vez el sonido de muerte.</summary>
+        private bool _deathSoundPlayed;
 
         /// <summary>Conecta el estado de partida y los sistemas utilizados por la pantalla.</summary>
         public BaseScreen(
@@ -99,7 +122,9 @@ namespace OxygenInDecrease.UI
             CraftingSystem craftingSystem,
             InventorySystem inventorySystem,
             BaseFurnitureSystem furnitureSystem,
-            Action returnToMenu)
+            Action returnToMenu,
+            LeaderboardStore leaderboardStore,
+            AudioManager audioManager)
         {
             _state = state;
             _timeSystem = timeSystem;
@@ -110,17 +135,62 @@ namespace OxygenInDecrease.UI
             _inventorySystem = inventorySystem;
             _furnitureSystem = furnitureSystem;
             _returnToMenu = returnToMenu;
+            _leaderboardStore = leaderboardStore;
+            _audioManager = audioManager;
         }
 
         /// <summary>Actualiza la pantalla; el tiempo del juego avanza solo mediante acciones explícitas.</summary>
         public void Update()
         {
+            if (!_state.PlayerStats.IsAlive)
+            {
+                _audioManager.SetMusicScene(MusicScene.None);
+                _audioManager.SetEventAlarm(false);
+                if (!_deathSoundPlayed)
+                {
+                    _audioManager.PlayEffect(AudioEffect.PlayerDeath);
+                    _deathSoundPlayed = true;
+                }
+            }
+            else
+            {
+                MusicScene scene = _state.IsAtBase
+                    ? MusicScene.Base
+                    : _state.CurrentRoom?.Enemies.Count > 0
+                        ? MusicScene.Combat
+                        : _state.CurrentRoom is { HasLoot: true }
+                            ? MusicScene.Loot
+                            : MusicScene.Base;
+                _audioManager.SetMusicScene(scene);
+                _audioManager.SetEventAlarm(_state.ActiveEvents.Count > 0);
+            }
+
+            if (_state.PlayerStats.IsAlive || _leaderboardSubmitted)
+                return;
+
+            if (Raylib.IsKeyPressed(KeyboardKey.Backspace) && _leaderboardPlayerName.Length > 0)
+                _leaderboardPlayerName = _leaderboardPlayerName[..^1];
+
+            int codepoint = Raylib.GetCharPressed();
+            while (codepoint > 0)
+            {
+                if (_leaderboardPlayerName.Length < LeaderboardStore.MaximumPlayerNameLength && codepoint <= char.MaxValue)
+                {
+                    char character = (char)codepoint;
+                    if (char.IsLetterOrDigit(character) || character == ' ' || character == '-' || character == '_')
+                        _leaderboardPlayerName += character;
+                }
+
+                codepoint = Raylib.GetCharPressed();
+            }
         }
 
         /// <summary>Dibuja la vista activa, las capas superpuestas y las ayudas pendientes.</summary>
         public void Draw()
         {
             UIHelper.BeginFrame();
+            int width = Raylib.GetScreenWidth();
+            int height = Raylib.GetScreenHeight();
             if (_isPaused)
             {
                 DrawPauseScreen();
@@ -128,12 +198,18 @@ namespace OxygenInDecrease.UI
                 return;
             }
 
+            if (_discardingItem.HasValue)
+            {
+                DrawDiscardItemDialog(width, height);
+                UIHelper.DrawPendingTooltip();
+                return;
+            }
+
+            ScenarioBackgrounds.Draw(GetActiveBackground());
             DrawHeaderAndStats();
 
-            int height = Raylib.GetScreenHeight();
             int mainTop = (int)(height * 0.205f);
             int logTop = (int)(height * 0.68f);
-            int width = Raylib.GetScreenWidth();
             int margin = UIHelper.FontSize(24);
             int gap = UIHelper.FontSize(16);
             int columnWidth = (width - margin * 2 - gap) / 2;
@@ -149,17 +225,118 @@ namespace OxygenInDecrease.UI
             if (!_state.PlayerStats.IsAlive)
             {
                 Raylib.DrawRectangle(0, 0, width, height, new Color(0, 0, 0, 205));
-                DrawCenteredText("HAS PERECIDO EN EL VACÍO", height / 2 - UIHelper.FontSize(48), 30, Color.Red);
-                DrawCenteredText($"PUNTUACIÓN FINAL: {_state.Score}", height / 2, 20, Color.Gold);
-                int buttonWidth = UIHelper.FontSize(240);
-                int buttonHeight = UIHelper.FontSize(42);
+                DrawDeathScreen(width, height);
+            }
+        }
+
+        /// <summary>Solicita un nombre y registra una sola vez la puntuación y el tiempo sobrevivido.</summary>
+        private void DrawDeathScreen(int width, int height)
+        {
+            int centerY = height / 2;
+            DrawCenteredText("HAS PERECIDO EN EL VACÍO", centerY - UIHelper.FontSize(135), 30, Color.Red);
+            DrawCenteredText($"PUNTUACIÓN FINAL: {_state.Score}", centerY - UIHelper.FontSize(88), 20, Color.Gold);
+            DrawCenteredText(
+                $"TIEMPO SOBREVIVIDO: {_state.SurvivedHours / 24} d  {_state.SurvivedHours % 24:00} h",
+                centerY - UIHelper.FontSize(55),
+                16,
+                Color.LightGray);
+
+            int buttonWidth = Math.Min(UIHelper.FontSize(280), width - UIHelper.FontSize(32));
+            int buttonHeight = UIHelper.FontSize(42);
+            int buttonX = (width - buttonWidth) / 2;
+            if (!_leaderboardSubmitted)
+            {
+                DrawCenteredText(
+                    $"Introduce tu nombre (máximo {LeaderboardStore.MaximumPlayerNameLength} caracteres):",
+                    centerY - UIHelper.FontSize(16),
+                    14,
+                    Color.RayWhite);
+                int nameBoxWidth = Math.Min(UIHelper.FontSize(360), width - UIHelper.FontSize(32));
+                int nameBoxHeight = UIHelper.FontSize(44);
+                int nameBoxX = (width - nameBoxWidth) / 2;
+                int nameBoxY = centerY + UIHelper.FontSize(10);
+                var nameBox = new Rectangle(nameBoxX, nameBoxY, nameBoxWidth, nameBoxHeight);
+                Raylib.DrawRectangleRec(nameBox, new Color(15, 25, 36, 255));
+                Raylib.DrawRectangleLinesEx(nameBox, 2f, Color.SkyBlue);
+                UIHelper.DrawText(
+                    string.IsNullOrEmpty(_leaderboardPlayerName) ? "Escribe tu nombre" : _leaderboardPlayerName,
+                    nameBoxX + UIHelper.FontSize(12),
+                    nameBoxY + (nameBoxHeight - UIHelper.FontSize(18)) / 2,
+                    18,
+                    string.IsNullOrEmpty(_leaderboardPlayerName) ? Color.Gray : Color.RayWhite);
+
                 if (UIHelper.DrawButton(
-                        new Rectangle((width - buttonWidth) / 2, height / 2 + UIHelper.FontSize(42), buttonWidth, buttonHeight),
+                        new Rectangle(buttonX, nameBoxY + nameBoxHeight + UIHelper.FontSize(12), buttonWidth, buttonHeight),
+                        "Guardar puntuación",
+                        Color.DarkGreen,
+                        "Guarda tu nombre, puntuación y tiempo en la clasificación local."))
+                    SaveLeaderboardEntry();
+
+                if (!string.IsNullOrEmpty(_leaderboardSaveError))
+                    DrawCenteredText(_leaderboardSaveError, nameBoxY + nameBoxHeight + buttonHeight + UIHelper.FontSize(18), 12, Color.Red);
+            }
+            else
+            {
+                DrawCenteredText("Resultado guardado en la clasificación local.", centerY - UIHelper.FontSize(8), 14, Color.Green);
+                if (UIHelper.DrawButton(
+                        new Rectangle(buttonX, centerY + UIHelper.FontSize(25), buttonWidth, buttonHeight),
                         "Volver al menú",
                         Color.DarkBlue,
                         "Vuelve al menú principal para iniciar una nueva partida."))
                     _returnToMenu();
             }
+        }
+
+        /// <summary>Guarda la partida terminada y conserva el error para mostrarlo si falla el acceso al disco.</summary>
+        private void SaveLeaderboardEntry()
+        {
+            string playerName = _leaderboardPlayerName.Trim();
+            if (string.IsNullOrWhiteSpace(playerName))
+            {
+                _leaderboardSaveError = "Escribe un nombre antes de guardar.";
+                return;
+            }
+
+            try
+            {
+                _leaderboardStore.Add(playerName, _state.Score, _state.SurvivedHours);
+                _leaderboardSubmitted = true;
+                _leaderboardSaveError = null;
+            }
+            catch (System.IO.IOException exception)
+            {
+                _leaderboardSaveError = $"No se pudo guardar la puntuación: {exception.Message}";
+            }
+            catch (UnauthorizedAccessException exception)
+            {
+                _leaderboardSaveError = $"No hay permiso para guardar la puntuación: {exception.Message}";
+            }
+        }
+
+        /// <summary>Selecciona el fondo apropiado para la ubicación y el tipo de sala actuales.</summary>
+        private ScenarioBackground GetActiveBackground()
+        {
+            if (_state.IsAtBase)
+                return _view == View.Map
+                    ? ScenarioBackground.LevelSelection
+                    : ScenarioBackground.Base;
+
+            var room = _state.CurrentRoom;
+            if (room == null)
+                return ScenarioBackground.Exploration;
+            if (room.IsSecretRoom)
+                return ScenarioBackground.SecretRoom;
+            if (!room.HasLoot)
+                return ScenarioBackground.Combat;
+            if (_lootBackgroundRoom != room)
+            {
+                _lootBackgroundRoom = room;
+                _lootRoomBackground = _backgroundRandom.Next(2) == 0
+                    ? ScenarioBackground.LootCacheA
+                    : ScenarioBackground.LootCacheB;
+            }
+
+            return _lootRoomBackground;
         }
 
         /// <summary>Dibuja ubicación, controles, puntuación y las cinco barras de supervivencia.</summary>
@@ -261,8 +438,8 @@ namespace OxygenInDecrease.UI
                     new Rectangle(x, y + buttonHeight + buttonGap, buttonWidth, buttonHeight),
                     "Configuración",
                     Color.DarkBlue,
-                    "Abre las opciones de resolución y pantalla completa."))
-                _pauseSettingsScreen = new SettingsScreen(() => _pauseSettingsScreen = null);
+                    "Abre las opciones de resolución, sonido y volumen."))
+                _pauseSettingsScreen = new SettingsScreen(() => _pauseSettingsScreen = null, _audioManager);
             if (UIHelper.DrawButton(
                     new Rectangle(x, y + (buttonHeight + buttonGap) * 2, buttonWidth, buttonHeight),
                     "Volver al menú principal",
@@ -274,6 +451,7 @@ namespace OxygenInDecrease.UI
         /// <summary>Dibuja el panel izquierdo y delega en la vista seleccionada.</summary>
         private void DrawMainPanel(int x, int y, int width, int height)
         {
+            Raylib.DrawRectangle(x, y, width, height, new Color(5, 9, 16, 215));
             Raylib.DrawRectangleLines(x, y, width, height, Color.Gray);
             string heading = _view switch
             {
@@ -351,7 +529,10 @@ namespace OxygenInDecrease.UI
                     "Usar cama médica",
                     Color.DarkBlue,
                     "Pasan 4 horas. La cama recupera salud, energía y cordura según su nivel; la simulación de la estación continúa."))
-                _furnitureSystem.Use(_state, BaseFurniture.Bed);
+            {
+                if (_furnitureSystem.Use(_state, BaseFurniture.Bed))
+                    _audioManager.PlayEffect(AudioEffect.ItemUse);
+            }
 
             int textY = row2 + buttonHeight + UIHelper.FontSize(8);
             UIHelper.DrawWrappedText(
@@ -465,7 +646,18 @@ namespace OxygenInDecrease.UI
                         Color.DarkGreen,
                         "Explora una sala. Puede contener botín o enemigos. Cada zona registrada aporta al objetivo 3/3 para desbloquear el siguiente nodo; puedes continuar después.")
                     && _state.PlayerStats.IsAlive)
+                {
                     _explorationSystem.Explore(_state);
+                    if (_state.CurrentRoom is { } discoveredRoom)
+                    {
+                        AudioEffect discoveryEffect = discoveredRoom.IsSecretRoom
+                            ? AudioEffect.SecretFound
+                            : discoveredRoom.HasLoot
+                                ? AudioEffect.LootFound
+                                : AudioEffect.CombatStart;
+                        _audioManager.PlayEffect(discoveryEffect);
+                    }
+                }
                 rowY += buttonHeight + UIHelper.FontSize(7);
                 UIHelper.DrawWrappedText(
                     "El progreso 3/3 solo desbloquea el siguiente nodo; puedes seguir explorando este.",
@@ -478,13 +670,13 @@ namespace OxygenInDecrease.UI
             }
             else
             {
-                DrawEncounter(x + inset, rowY, buttonWidth, Math.Min(buttonHeight, Math.Max(1, contentBottom - rowY)));
+                DrawEncounter(x + inset, rowY, buttonWidth, contentBottom);
             }
 
         }
 
         /// <summary>Muestra la acción de recoger botín o las opciones de combate de la sala.</summary>
-        private void DrawEncounter(int x, int y, int width, int buttonHeight)
+        private void DrawEncounter(int x, int y, int width, int contentBottom)
         {
             var room = _state.CurrentRoom!;
             UIHelper.DrawText(room.Name, x, y, 14, Color.SkyBlue);
@@ -492,25 +684,30 @@ namespace OxygenInDecrease.UI
 
             if (room.HasLoot)
             {
-                UIHelper.DrawWrappedText(
-                    "Alijo disponible. En el panel derecho selecciona qué llevar y la cantidad; puedes recogerlo en varias tandas.",
-                    x,
-                    y,
-                    width,
-                    UIHelper.FontSize(55),
-                    10,
-                    Color.LightGray);
-                y += UIHelper.FontSize(57);
-                if (room.SpecialItem.HasValue)
+                string lootMessage = room.SpecialItem.HasValue
+                    ? $"Alijo disponible, incluido {CraftingSystem.GetItemName(room.SpecialItem.Value)}. En el panel derecho elige qué llevar; puedes dejar el resto y seguir explorando."
+                    : "Alijo disponible. En el panel derecho elige qué llevar; puedes dejar el resto y seguir explorando.";
+                int availableHeight = Math.Max(0, contentBottom - y);
+                if (availableHeight > 0)
                 {
+                    int buttonHeight = Math.Min(UIHelper.FontSize(28), availableHeight);
+                    int buttonY = contentBottom - buttonHeight;
+                    int messageHeight = Math.Max(0, buttonY - y - UIHelper.FontSize(5));
                     UIHelper.DrawWrappedText(
-                        $"Hallazgo especial: {CraftingSystem.GetItemName(room.SpecialItem.Value)}. Elige la cantidad en el panel de saqueo.",
+                        lootMessage,
                         x,
                         y,
                         width,
-                        UIHelper.FontSize(38),
+                        messageHeight,
                         10,
-                        Color.Gold);
+                        Color.LightGray);
+                    if (UIHelper.DrawButton(
+                            new Rectangle(x, buttonY, width, buttonHeight),
+                            "Seguir explorando",
+                            Color.DarkBlue,
+                            "Deja en esta sala todo el botín que aún no hayas recogido y permite investigar otro sector del mismo nodo sin regresar a la base. La acción consume 1 hora.")
+                        && _state.PlayerStats.IsAlive)
+                        _explorationSystem.ContinueExploring(_state);
                 }
             }
             else
@@ -523,11 +720,11 @@ namespace OxygenInDecrease.UI
                 y += UIHelper.FontSize(16);
                 int actionGap = UIHelper.FontSize(6);
                 int actionWidth = (width - actionGap) / 2;
-                int encounterButtonHeight = Math.Min(buttonHeight, UIHelper.FontSize(28));
+                int encounterButtonHeight = Math.Min(UIHelper.FontSize(28), Math.Max(1, contentBottom - y));
                 if (UIHelper.DrawButton(new Rectangle(x, y, actionWidth, encounterButtonHeight), "Atacar (1 h)", new Color(120, 20, 20, 255),
                         GetAttackTooltip())
                     && _state.PlayerStats.IsAlive)
-                    _explorationSystem.Attack(_state);
+                    PerformAttack();
                 if (UIHelper.DrawButton(new Rectangle(x + actionWidth + actionGap, y, actionWidth, encounterButtonHeight), "Huir (1 h)", Color.DarkGray,
                         "Abandona esta sala sin recoger su botín ni contarla como zona despejada. El nodo queda disponible para seguir explorándolo.")
                     && _state.PlayerStats.IsAlive)
@@ -536,6 +733,31 @@ namespace OxygenInDecrease.UI
                     $"Daño por ataque: {InventorySystem.GetWeaponDamage(_state.EquippedWeapon)}. Los enemigos restantes contraatacan.",
                     x, y + encounterButtonHeight + UIHelper.FontSize(3), 10, Color.LightGray);
             }
+        }
+
+        /// <summary>Reproduce impactos de combate según el ataque y la respuesta de los enemigos.</summary>
+        private void PerformAttack()
+        {
+            RoomEncounter? room = _state.CurrentRoom;
+            if (room == null || room.Enemies.Count == 0)
+                return;
+
+            ResourceItem? weapon = _state.EquippedWeapon;
+            ResourceItem? requiredAmmo = InventorySystem.GetRequiredAmmo(weapon);
+            bool canAttack = !requiredAmmo.HasValue || _state.Inventory.Get(requiredAmmo.Value) > 0;
+            if (!canAttack)
+            {
+                _explorationSystem.Attack(_state);
+                return;
+            }
+
+            int enemyCountBefore = room.Enemies.Count;
+            float playerHealthBefore = _state.PlayerStats.Health;
+            _explorationSystem.Attack(_state);
+            _audioManager.PlayEffect(requiredAmmo.HasValue ? AudioEffect.WeaponFire : AudioEffect.MeleeImpact);
+            _audioManager.PlayEffect(room.Enemies.Count < enemyCountBefore ? AudioEffect.EnemyDown : AudioEffect.EnemyHit);
+            if (_state.PlayerStats.Health < playerHealthBefore)
+                _audioManager.PlayEffect(AudioEffect.EnemyAttack);
         }
 
         /// <summary>Lista objetos transportados y permite usarlos, equiparlos o descartarlos.</summary>
@@ -600,8 +822,20 @@ namespace OxygenInDecrease.UI
                 int useWidth = UIHelper.FontSize(48);
                 var itemInfoRect = new Rectangle(itemX, itemY, itemWidth - useWidth, rowHeight);
                 var mouse = Raylib.GetMousePosition();
-                if (Raylib.CheckCollisionPointRec(mouse, itemInfoRect))
-                    UIHelper.RegisterHoverTooltip(GetItemTooltip(item), mouse, 1);
+                bool isHoveringItem = Raylib.CheckCollisionPointRec(mouse, itemInfoRect);
+                if (isHoveringItem)
+                {
+                    string tooltip = amount > 0
+                        ? $"{GetItemTooltip(item)} Clic derecho para descartar una cantidad."
+                        : GetItemTooltip(item);
+                    UIHelper.RegisterHoverTooltip(tooltip, mouse, 1);
+                    if (amount > 0 && Raylib.IsMouseButtonPressed(MouseButton.Right))
+                    {
+                        _discardingItem = item;
+                        _discardQuantityText = amount.ToString();
+                        _isEditingDiscardQuantity = false;
+                    }
+                }
 
                 if (amount > 0 && InventorySystem.CanUse(_state, item) &&
                     UIHelper.DrawButton(
@@ -613,15 +847,197 @@ namespace OxygenInDecrease.UI
                         GetItemTooltip(item)))
                 {
                     if (item == ResourceItem.Grenades)
+                    {
+                        bool inCombat = _state.CurrentRoom?.Enemies.Count > 0;
                         _explorationSystem.ThrowGrenade(_state);
+                        if (inCombat)
+                            _audioManager.PlayEffect(AudioEffect.Explosion);
+                    }
                     else
-                        _inventorySystem.Use(_state, item);
+                    {
+                        if (_inventorySystem.Use(_state, item))
+                            _audioManager.PlayEffect(AudioEffect.ItemUse);
+                    }
                 }
             }
+
+            if (_discardingItem.HasValue)
+                return;
 
             int backY = y + height - UIHelper.FontSize(35);
             if (UIHelper.DrawButton(new Rectangle(x + inset, backY, width - inset * 2, UIHelper.FontSize(28)), "Volver", Color.DarkGray))
                 _view = _state.IsAtBase ? View.Base : View.Node;
+        }
+
+        /// <summary>Muestra un selector para descartar una cantidad elegida del inventario.</summary>
+        private void DrawDiscardItemDialog(int screenWidth, int screenHeight)
+        {
+            if (Raylib.IsKeyPressed(KeyboardKey.Escape))
+            {
+                _discardingItem = null;
+                _isEditingDiscardQuantity = false;
+                return;
+            }
+
+            ResourceItem item = _discardingItem!.Value;
+            int available = _state.Inventory.Get(item);
+            if (available <= 0)
+            {
+                _discardingItem = null;
+                return;
+            }
+
+            int panelWidth = Math.Min(UIHelper.FontSize(460), screenWidth - UIHelper.FontSize(32));
+            int panelHeight = Math.Min(UIHelper.FontSize(220), screenHeight - UIHelper.FontSize(32));
+            int panelX = (screenWidth - panelWidth) / 2;
+            int panelY = (screenHeight - panelHeight) / 2;
+            Raylib.DrawRectangle(0, 0, screenWidth, screenHeight, new Color(0, 0, 0, 190));
+            var panel = new Rectangle(panelX, panelY, panelWidth, panelHeight);
+            Raylib.DrawRectangleRec(panel, new Color(9, 15, 23, 255));
+            Raylib.DrawRectangleLinesEx(panel, 2f, Color.Orange);
+            UIHelper.DrawText(
+                "DESCARTAR OBJETOS",
+                panelX + UIHelper.FontSize(12),
+                panelY + UIHelper.FontSize(10),
+                17,
+                Color.Orange);
+            GameAtlas.DrawItem(item, panelX + UIHelper.FontSize(14), panelY + UIHelper.FontSize(43), UIHelper.FontSize(30));
+            UIHelper.DrawText(
+                $"{CraftingSystem.GetItemName(item)} | Tienes {available}",
+                panelX + UIHelper.FontSize(52),
+                panelY + UIHelper.FontSize(48),
+                12,
+                Color.RayWhite);
+            UIHelper.DrawText(
+                "Esta acción elimina los objetos de forma permanente.",
+                panelX + UIHelper.FontSize(12),
+                panelY + UIHelper.FontSize(82),
+                9,
+                Color.LightGray);
+
+            UIHelper.DrawText(
+                $"Cantidad: {Math.Clamp(int.TryParse(_discardQuantityText, out int parsed) ? parsed : 0, 0, available)}/{available}",
+                panelX + UIHelper.FontSize(12),
+                panelY + UIHelper.FontSize(103),
+                10,
+                Color.Gold);
+
+            int inset = UIHelper.FontSize(12);
+            int sliderY = panelY + UIHelper.FontSize(122);
+            var slider = new Rectangle(panelX + inset, sliderY, panelWidth - inset * 2, UIHelper.FontSize(12));
+            Raylib.DrawRectangleRec(slider, Color.DarkGray);
+            int quantity = Math.Clamp(int.TryParse(_discardQuantityText, out parsed) ? parsed : 0, 0, available);
+            if (!_isEditingDiscardQuantity)
+                _discardQuantityText = quantity.ToString();
+
+            var mouse = Raylib.GetMousePosition();
+            if (Raylib.IsMouseButtonDown(MouseButton.Left) && Raylib.CheckCollisionPointRec(mouse, slider))
+            {
+                quantity = Math.Clamp(
+                    (int)MathF.Round((mouse.X - slider.X) / slider.Width * available),
+                    0,
+                    available);
+                _discardQuantityText = quantity.ToString();
+                _isEditingDiscardQuantity = false;
+            }
+
+            Raylib.DrawRectangleRec(
+                new Rectangle(slider.X, slider.Y, slider.Width * quantity / available, slider.Height),
+                Color.Orange);
+            Raylib.DrawRectangleLines((int)slider.X, (int)slider.Y, (int)slider.Width, (int)slider.Height, Color.LightGray);
+            var amountField = new Rectangle(
+                panelX + panelWidth - inset - UIHelper.FontSize(76),
+                panelY + UIHelper.FontSize(146),
+                UIHelper.FontSize(76),
+                UIHelper.FontSize(22));
+            UpdateDiscardQuantityInput(amountField, available);
+            quantity = Math.Clamp(int.TryParse(_discardQuantityText, out parsed) ? parsed : 0, 0, available);
+            if (!_isEditingDiscardQuantity)
+                _discardQuantityText = quantity.ToString();
+
+            UIHelper.DrawText(
+                "Cantidad exacta:",
+                panelX + inset,
+                (int)amountField.Y + UIHelper.FontSize(4),
+                9,
+                Color.LightGray);
+            Raylib.DrawRectangleRec(
+                amountField,
+                _isEditingDiscardQuantity ? new Color(38, 54, 72, 255) : new Color(22, 27, 35, 255));
+            Raylib.DrawRectangleLines(
+                (int)amountField.X,
+                (int)amountField.Y,
+                (int)amountField.Width,
+                (int)amountField.Height,
+                _isEditingDiscardQuantity ? Color.SkyBlue : Color.Gray);
+            UIHelper.DrawText(
+                _discardQuantityText + (_isEditingDiscardQuantity ? "|" : ""),
+                (int)amountField.X + UIHelper.FontSize(5),
+                (int)amountField.Y + UIHelper.FontSize(3),
+                9,
+                Color.RayWhite);
+
+            int buttonGap = UIHelper.FontSize(8);
+            int buttonY = panelY + panelHeight - UIHelper.FontSize(42);
+            int buttonWidth = (panelWidth - inset * 2 - buttonGap) / 2;
+            bool canDiscard = quantity > 0;
+            if (UIHelper.DrawButton(
+                    new Rectangle(panelX + inset, buttonY, buttonWidth, UIHelper.FontSize(30)),
+                    $"Descartar x{quantity}",
+                    canDiscard ? Color.Maroon : Color.DarkGray,
+                    "Elimina permanentemente la cantidad seleccionada del inventario.")
+                && canDiscard)
+            {
+                _state.Inventory.Set(item, available - quantity);
+                _state.AddLog($"Descartaste {quantity} {CraftingSystem.GetShortItemName(item)}.");
+                _discardingItem = null;
+                _isEditingDiscardQuantity = false;
+            }
+
+            if (UIHelper.DrawButton(
+                    new Rectangle(panelX + inset + buttonWidth + buttonGap, buttonY, buttonWidth, UIHelper.FontSize(30)),
+                    "Cancelar",
+                    Color.DarkBlue))
+            {
+                _discardingItem = null;
+                _isEditingDiscardQuantity = false;
+            }
+        }
+
+        /// <summary>Permite escribir una cantidad numérica exacta para descartar.</summary>
+        private void UpdateDiscardQuantityInput(Rectangle amountField, int maxQuantity)
+        {
+            if (Raylib.IsMouseButtonPressed(MouseButton.Left))
+            {
+                if (Raylib.CheckCollisionPointRec(Raylib.GetMousePosition(), amountField))
+                {
+                    _isEditingDiscardQuantity = true;
+                    _discardQuantityText = "";
+                }
+                else
+                {
+                    _isEditingDiscardQuantity = false;
+                }
+            }
+
+            if (!_isEditingDiscardQuantity)
+                return;
+
+            if (Raylib.IsKeyPressed(KeyboardKey.Enter))
+                _isEditingDiscardQuantity = false;
+            else if (Raylib.IsKeyPressed(KeyboardKey.Backspace) && _discardQuantityText.Length > 0)
+                _discardQuantityText = _discardQuantityText[..^1];
+
+            int character = Raylib.GetCharPressed();
+            while (character > 0)
+            {
+                if (character >= '0' && character <= '9' && _discardQuantityText.Length < 8)
+                    _discardQuantityText += (char)character;
+                character = Raylib.GetCharPressed();
+            }
+
+            if (_discardQuantityText.Length > 0 && int.TryParse(_discardQuantityText, out int parsed))
+                _discardQuantityText = Math.Clamp(parsed, 0, maxQuantity).ToString();
         }
 
         /// <summary>Dibuja los slots exclusivos de armas, mochila y armadura equipada.</summary>
@@ -800,17 +1216,24 @@ namespace OxygenInDecrease.UI
                 Raylib.DrawRectangleLines(cardX, cardY, (int)cardRect.Width, (int)cardRect.Height, Color.Gray);
 
                 bool canCraft = _craftingSystem.CanCraft(_state, recipe);
-                int titleWidth = cardWidth - buttonWidth - UIHelper.FontSize(18);
+                int iconSize = Math.Min(
+                    UIHelper.FontSize(22),
+                    Math.Max(UIHelper.FontSize(14), cardHeight - UIHelper.FontSize(28)));
+                int contentX = cardX + UIHelper.FontSize(5);
+                GameAtlas.DrawItem(recipe.Output, contentX, cardY + UIHelper.FontSize(2), iconSize);
+                int textX = contentX + iconSize + UIHelper.FontSize(4);
+                int buttonX = cardX + cardWidth - inset - buttonWidth;
+                int titleWidth = Math.Max(1, buttonX - textX - UIHelper.FontSize(4));
                 string recipeTitle = UIHelper.MeasureText(recipe.Name, 8) > titleWidth
                     ? CraftingSystem.GetShortItemName(recipe.Output)
                     : recipe.Name;
-                UIHelper.DrawText(recipeTitle, cardX + UIHelper.FontSize(5), cardY + UIHelper.FontSize(2), 8,
+                UIHelper.DrawText(recipeTitle, textX, cardY + UIHelper.FontSize(2), 8,
                     canCraft ? Color.RayWhite : Color.Gray);
                 int actualWorkshopLevel = _state.FurnitureLevels[BaseFurniture.CraftingTable];
                 int outputAmount = CraftingSystem.GetOutputAmount(_state, recipe);
                 UIHelper.DrawText(
                     $"Taller req. {recipe.RequiredWorkshopLevel} | Salida x{outputAmount}",
-                    cardX + UIHelper.FontSize(5),
+                    textX,
                     cardY + UIHelper.FontSize(12),
                     8,
                     actualWorkshopLevel >= recipe.RequiredWorkshopLevel ? Color.LightGray : Color.Orange);
@@ -819,11 +1242,16 @@ namespace OxygenInDecrease.UI
                     CraftingSystem.FormatShortCosts(recipe.Costs),
                     cardWidth - UIHelper.FontSize(12),
                     8);
-                for (int line = 0; line < Math.Min(2, costLines.Count); line++)
+                int costLineHeight = UIHelper.FontSize(8);
+                int availableCostLines = Math.Clamp(
+                    (cardHeight - UIHelper.FontSize(32)) / costLineHeight + 1,
+                    0,
+                    2);
+                for (int line = 0; line < Math.Min(availableCostLines, costLines.Count); line++)
                     UIHelper.DrawText(
                         costLines[line],
                         cardX + UIHelper.FontSize(5),
-                        cardY + UIHelper.FontSize(22 + line * 8),
+                        cardY + UIHelper.FontSize(28 + line * 8),
                         8,
                         Color.LightGray);
 
@@ -836,7 +1264,10 @@ namespace OxygenInDecrease.UI
                         canCraft ? Color.DarkGreen : Color.DarkGray,
                         GetRecipeTooltip(recipe))
                     && canCraft)
-                    _craftingSystem.Craft(_state, recipe.Id);
+                {
+                if (_craftingSystem.Craft(_state, recipe.Id))
+                    _audioManager.PlayEffect(AudioEffect.Craft);
+                }
             }
 
             int navY = y + height - UIHelper.FontSize(35);
@@ -862,10 +1293,38 @@ namespace OxygenInDecrease.UI
         private string GetRecipeTooltip(CraftingRecipe recipe)
         {
             int currentLevel = _state.FurnitureLevels[BaseFurniture.CraftingTable];
-            string workshopRequirement = currentLevel < recipe.RequiredWorkshopLevel
-                ? $"Bloqueado: requiere mesa de crafteo nivel {recipe.RequiredWorkshopLevel}; nivel actual {currentLevel}."
-                : $"Requiere mesa de crafteo nivel {recipe.RequiredWorkshopLevel} (actual: {currentLevel}).";
-            return $"{recipe.Description} {workshopRequirement} Coste: {CraftingSystem.FormatCosts(recipe.Costs)}.";
+            var blockers = new List<string>();
+            if (!_state.IsAtBase)
+                blockers.Add("Debes estar en la base.");
+            if (!_state.PlayerStats.IsAlive)
+                blockers.Add("El jugador no puede fabricar mientras está muerto.");
+            if (currentLevel < recipe.RequiredWorkshopLevel)
+                blockers.Add($"Requiere taller nivel {recipe.RequiredWorkshopLevel}; tienes nivel {currentLevel}.");
+
+            bool materialsAvailable = true;
+            foreach (var cost in recipe.Costs)
+            {
+                int available = _state.GetAvailableItemCount(cost.Key);
+                if (available < cost.Value)
+                {
+                    materialsAvailable = false;
+                    blockers.Add($"Faltan {cost.Value - available} {CraftingSystem.GetShortItemName(cost.Key)}.");
+                }
+            }
+
+            if (materialsAvailable &&
+                _state.IsAtBase &&
+                !_state.CanAddAtBaseAfterConsuming(
+                    recipe.Output,
+                    CraftingSystem.GetOutputAmount(_state, recipe),
+                    recipe.Costs))
+                blockers.Add("No hay espacio en la mochila o la estantería para el resultado.");
+
+            string requirements =
+                $"{recipe.Description} Requiere taller nivel {recipe.RequiredWorkshopLevel} (actual: {currentLevel}). Coste: {CraftingSystem.FormatCosts(recipe.Costs)}.";
+            return blockers.Count == 0
+                ? requirements
+                : $"{requirements} No se puede fabricar: {string.Join(" ", blockers)}";
         }
 
         /// <summary>Muestra resultado, costes, disponibilidad y requisito de progresión de la receta.</summary>
@@ -900,12 +1359,30 @@ namespace OxygenInDecrease.UI
             {
                 int available = _state.GetAvailableItemCount(cost.Key);
                 Color color = available >= cost.Value ? new Color(120, 210, 120, 255) : Color.Orange;
+                GameAtlas.DrawItem(cost.Key, textX, textY, UIHelper.FontSize(12));
                 UIHelper.DrawText(
                     $"{CraftingSystem.GetItemName(cost.Key)}: {cost.Value} necesarios (tienes {available})",
-                    textX,
+                    textX + UIHelper.FontSize(16),
                     textY,
                     9,
                     color);
+                textY += UIHelper.FontSize(13);
+            }
+
+            bool materialsAvailable = recipe.Costs.All(cost =>
+                _state.GetAvailableItemCount(cost.Key) >= cost.Value);
+            if (materialsAvailable &&
+                !_state.CanAddAtBaseAfterConsuming(
+                    recipe.Output,
+                    CraftingSystem.GetOutputAmount(_state, recipe),
+                    recipe.Costs))
+            {
+                UIHelper.DrawText(
+                    "No hay espacio para guardar el resultado en mochila/estantería.",
+                    textX,
+                    textY,
+                    9,
+                    Color.Orange);
                 textY += UIHelper.FontSize(13);
             }
 
@@ -935,6 +1412,7 @@ namespace OxygenInDecrease.UI
         /// <summary>Muestra eventos o, según el contexto, el almacén, combate o botín.</summary>
         private void DrawEventsPanel(int x, int y, int width, int height)
         {
+            Raylib.DrawRectangle(x, y, width, height, new Color(5, 9, 16, 215));
             if (_view == View.Crafting && _hoveredRecipe != null)
             {
                 DrawCraftingDetailsPanel(x, y, width, height, _hoveredRecipe);
@@ -998,7 +1476,10 @@ namespace OxygenInDecrease.UI
                 {
                     _timeSystem.AdvanceTime(_state, eventData.InteractionHours);
                     if (_state.PlayerStats.IsAlive)
-                        _eventSystem.InteractWithEvent(_state, eventData);
+                    {
+                        if (_eventSystem.InteractWithEvent(_state, eventData))
+                            _audioManager.PlayEffect(AudioEffect.ItemUse);
+                    }
                 }
             }
         }
@@ -1055,10 +1536,16 @@ namespace OxygenInDecrease.UI
                         : 1;
                     int labelWidth = cellWidth - (actionWidth + buttonGap) * actions - UIHelper.FontSize(7);
                     var labelRect = new Rectangle(cellX, cellY, Math.Max(1, labelWidth), rowHeight);
+                    int itemIconSize = Math.Min(UIHelper.FontSize(12), Math.Max(1, rowHeight - UIHelper.FontSize(2)));
+                    GameAtlas.DrawItem(
+                        item,
+                        cellX,
+                        cellY + (rowHeight - itemIconSize) / 2,
+                        itemIconSize);
                     Raylib.BeginScissorMode((int)labelRect.X, (int)labelRect.Y, (int)labelRect.Width, (int)labelRect.Height);
                     UIHelper.DrawText(
                         $"{CraftingSystem.GetShortItemName(item)} x{amount}",
-                        cellX,
+                        cellX + itemIconSize + UIHelper.FontSize(3),
                         cellY + Math.Max(1, (rowHeight - UIHelper.FontSize(8)) / 2),
                         8,
                         amount > 0 ? Color.RayWhite : Color.Gray);
@@ -1073,6 +1560,8 @@ namespace OxygenInDecrease.UI
                             $"Retira de la estantería tantas unidades de {CraftingSystem.GetItemName(item)} como quepan en tu mochila."))
                     {
                         int moved = _state.WithdrawFromBase(item, amount);
+                        if (moved > 0)
+                            _audioManager.PlayEffect(AudioEffect.LootPickup);
                         _state.AddLog(moved > 0
                             ? $"Llevaste {moved} {CraftingSystem.GetShortItemName(item)} de la estantería."
                             : "No hay espacio en la mochila para retirar ese objeto.");
@@ -1084,7 +1573,10 @@ namespace OxygenInDecrease.UI
                             "Usar",
                             Color.DarkBlue,
                             GetItemTooltip(item)))
-                        _inventorySystem.Use(_state, item);
+                    {
+                        if (_inventorySystem.Use(_state, item))
+                            _audioManager.PlayEffect(AudioEffect.ItemUse);
+                    }
 
                     if (amount > 0)
                     {
@@ -1337,6 +1829,8 @@ namespace OxygenInDecrease.UI
                 && canTake)
             {
                 int collected = _explorationSystem.CollectLoot(_state, item, quantity);
+                if (collected > 0)
+                    _audioManager.PlayEffect(AudioEffect.LootPickup);
                 if (collected > 0 && _state.CurrentRoom == room && room.GetLootAmount(item) > 0)
                     _lootQuantityText = GetMaxLootQuantity(room, item).ToString();
             }
@@ -1353,6 +1847,8 @@ namespace OxygenInDecrease.UI
                 && _state.PlayerStats.IsAlive)
             {
                 int collected = _explorationSystem.CollectAllLoot(_state);
+                if (collected > 0)
+                    _audioManager.PlayEffect(AudioEffect.LootPickup);
                 if (collected > 0 && _state.CurrentRoom == room &&
                     _selectedLootItem.HasValue &&
                     room.GetLootAmount(_selectedLootItem.Value) > 0)
@@ -1529,7 +2025,10 @@ namespace OxygenInDecrease.UI
                         "Usar",
                         Color.DarkGreen,
                         effect))
-                    _furnitureSystem.Use(_state, furniture);
+                {
+                    if (_furnitureSystem.Use(_state, furniture))
+                        _audioManager.PlayEffect(AudioEffect.ItemUse);
+                }
 
                 bool canUpgrade = _furnitureSystem.CanUpgrade(_state, furniture);
                 string upgradeTooltip = level >= 3
@@ -1541,7 +2040,10 @@ namespace OxygenInDecrease.UI
                         upgradeLabel,
                         canUpgrade ? Color.DarkBlue : Color.DarkGray,
                         upgradeTooltip))
-                    _furnitureSystem.Upgrade(_state, furniture);
+                {
+                    if (_furnitureSystem.Upgrade(_state, furniture))
+                        _audioManager.PlayEffect(AudioEffect.Craft);
+                }
 
                 rowY += rowHeight;
             }
@@ -1572,6 +2074,7 @@ namespace OxygenInDecrease.UI
             int height = Raylib.GetScreenHeight();
             int margin = UIHelper.FontSize(24);
             int panelHeight = height - y - UIHelper.FontSize(14);
+            Raylib.DrawRectangle(margin, y, width - margin * 2, panelHeight, new Color(5, 9, 16, 215));
             Raylib.DrawRectangleLines(margin, y, width - margin * 2, panelHeight, Color.Gray);
             UIHelper.DrawText("BITÁCORA | Registro de expedición y supervivencia", margin + UIHelper.FontSize(12), y + UIHelper.FontSize(8), 16, Color.Gold);
 

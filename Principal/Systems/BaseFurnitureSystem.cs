@@ -170,9 +170,9 @@ namespace OxygenInDecrease.Systems
         /// <summary>Devuelve el límite exacto de objetos para cada nivel de estantería.</summary>
         public static int GetStorageCapacity(int level) => level switch
         {
-            1 => 40,
-            2 => 50,
-            3 => 60,
+            1 => 50,
+            2 => 75,
+            3 => 100,
             _ => 0
         };
 
@@ -198,7 +198,7 @@ namespace OxygenInDecrease.Systems
                     ? "Instala un botiquín de pared; requiere antivirales para tratar la infección."
                     : $"Consume 1 antiviral y reduce {15 + level * 10} de infección (2 h).",
                 BaseFurniture.StorageRack => level == 0
-                    ? "Estantería de base para guardar los recursos que traes de expedición. Capacidad: 40 objetos al nivel 1."
+                    ? "Estantería de base para guardar los recursos que traes de expedición. Capacidad: 50 objetos al nivel 1."
                     : $"Almacena {GetStorageCapacity(level)} objetos en total; el nivel {level} aumenta la capacidad de la estantería.",
                 _ => ""
             };

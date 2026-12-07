@@ -10,6 +10,8 @@ namespace OxygenInDecrease.Systems
     /// <summary>Registra incidentes, aplica sus efectos y elige eventos aleatorios con el paso del tiempo.</summary>
     public class EventSystem
     {
+        /// <summary>Probabilidad base de que ocurra un evento por cada hora simulada.</summary>
+        private const double EventChancePerHour = 0.05;
         private readonly List<WorldEvent> _eventCatalog = new();
         private readonly Random _rng = new();
 
@@ -151,8 +153,8 @@ namespace OxygenInDecrease.Systems
                 }
             }
 
-            // 2. Probabilidad de disparar un evento nuevo (ej. 12% por cada hora transcurrida)
-            double chance = 0.12 * elapsedHours;
+            // Conserva una probabilidad por hora independiente sin exceder el 100 %.
+            double chance = 1d - Math.Pow(1d - EventChancePerHour, elapsedHours);
             if (_rng.NextDouble() > chance) return;
 
             // Filtrar eventos que no estén activos actualmente

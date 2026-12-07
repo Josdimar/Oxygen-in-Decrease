@@ -283,6 +283,20 @@ namespace OxygenInDecrease.Systems
             _timeSystem.AdvanceTime(state, 1);
         }
 
+        /// <summary>Deja el botín restante y permite seguir explorando el nodo actual.</summary>
+        public void ContinueExploring(GameState state)
+        {
+            var room = state.CurrentRoom;
+            if (state.IsAtBase || state.CurrentNodeId == null ||
+                room is not { HasLoot: true, HasRemainingLoot: true } ||
+                !state.PlayerStats.IsAlive)
+                return;
+
+            state.AddLog($"Dejaste el botín restante de {room.Name} y sigues en el nodo actual (-1 h).");
+            state.CurrentRoom = null;
+            _timeSystem.AdvanceTime(state, 1);
+        }
+
         /// <summary>Finaliza la expedición, deposita objetos en la estantería y avanza una hora.</summary>
         public void ReturnToBase(GameState state)
         {
@@ -331,6 +345,7 @@ namespace OxygenInDecrease.Systems
             return new RoomEncounter
             {
                 Name = "Sala secreta",
+                IsSecretRoom = true,
                 Description = "Un compartimento oculto intacto. Has encontrado un arma.",
                 Scrap = _rng.Next(3, 7),
                 ElectronicParts = _rng.Next(1, 4),

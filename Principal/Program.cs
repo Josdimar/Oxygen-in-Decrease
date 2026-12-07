@@ -12,15 +12,25 @@ namespace OxygenInDecrease
         /// <summary>Inicia la aplicación y libera los recursos gráficos al salir.</summary>
         static void Main()
         {
-            Raylib.InitWindow(960, 600, "Estación Sepultada - Prototipo");
+            Raylib.InitWindow(960, 600, "Oxygen in Decrease");
             Raylib.SetWindowMinSize(960, 600);
             Raylib.SetTargetFPS(60);
+            Raylib.InitAudioDevice();
+            var audioManager = new AudioManager();
+            UIHelper.SetAudioManager(audioManager);
             GameAtlas.Load();
+            ScenarioBackgrounds.Load();
 
             bool exitRequested = false;
+            var leaderboardStore = new LeaderboardStore();
             IGameScreen currentScreen;
             void SetScreen(IGameScreen screen) => currentScreen = screen;
-            IGameScreen CreateMainMenu() => new MainMenuScreen(SetScreen, CreateGameScreen, () => exitRequested = true);
+            IGameScreen CreateMainMenu() => new MainMenuScreen(
+                SetScreen,
+                CreateGameScreen,
+                () => exitRequested = true,
+                leaderboardStore,
+                audioManager);
             IGameScreen CreateGameScreen()
             {
                 var gameState = new GameState();
@@ -38,7 +48,9 @@ namespace OxygenInDecrease
                     new CraftingSystem(),
                     new InventorySystem(timeSystem),
                     furnitureSystem,
-                    () => SetScreen(CreateMainMenu()));
+                    () => SetScreen(CreateMainMenu()),
+                    leaderboardStore,
+                    audioManager);
             }
 
             currentScreen = CreateMainMenu();
@@ -48,6 +60,7 @@ namespace OxygenInDecrease
                 while (!exitRequested && !Raylib.WindowShouldClose())
                 {
                     currentScreen.Update();
+                    audioManager.Update();
 
                     Raylib.BeginDrawing();
                     Raylib.ClearBackground(new Color(18, 20, 28, 255));
@@ -57,6 +70,9 @@ namespace OxygenInDecrease
             }
             finally
             {
+                audioManager.Unload();
+                Raylib.CloseAudioDevice();
+                ScenarioBackgrounds.Unload();
                 GameAtlas.Unload();
                 Raylib.CloseWindow();
             }

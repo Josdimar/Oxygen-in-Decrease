@@ -24,8 +24,8 @@ namespace OxygenInDecrease.Core
 
         /// <summary>Objetos que transporta el jugador durante las expediciones.</summary>
         public Inventory Inventory { get; } = new();
-        /// <summary>Almacén común de la base; comienza con los 40 objetos de una estantería nivel 1.</summary>
-        public BaseStorage BaseStorage { get; } = new(40);
+        /// <summary>Almacén común de la base; comienza con los 50 objetos de una estantería nivel 1.</summary>
+        public BaseStorage BaseStorage { get; } = new(50);
         /// <summary>Accesor para consultar o actualizar la cantidad transportada de chatarra.</summary>
         public int Scrap { get => Inventory.Get(ResourceItem.Scrap); set => Inventory.Set(ResourceItem.Scrap, value); }
         /// <summary>Cantidad transportada de raciones.</summary>
@@ -38,6 +38,8 @@ namespace OxygenInDecrease.Core
         public int ArmorDurability { get; set; }
         /// <summary>Puntuación obtenida por tiempo, encuentros, salas y desbloqueos.</summary>
         public long Score { get; set; }
+        /// <summary>Horas completas de juego transcurridas desde el inicio a las 08:00 del primer día.</summary>
+        public int SurvivedHours => Math.Max(0, (Day - 1) * 24 + Hour - 8);
         /// <summary>Nivel de mejora actual de cada mueble de la base.</summary>
         public Dictionary<BaseFurniture, int> FurnitureLevels { get; } = new()
         {
@@ -112,7 +114,8 @@ namespace OxygenInDecrease.Core
                 cost => cost.Key,
                 cost => cost.Value - Math.Min(BaseStorage.Get(cost.Key), cost.Value));
             int backpackCapacity = Inventory.GetAddCapacityAfterConsuming(item, backpackCosts);
-            return amount <= storageFreeAfterConsumption + backpackCapacity;
+            long totalCapacity = (long)storageFreeAfterConsumption + backpackCapacity;
+            return amount <= totalCapacity;
         }
 
         /// <summary>Guarda primero el objeto en la base y lleva en la mochila lo que no quepa.</summary>

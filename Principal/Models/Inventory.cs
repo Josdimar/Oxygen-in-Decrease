@@ -65,6 +65,14 @@ namespace OxygenInDecrease.Models
             if (amount <= 0) return 0;
 
             int current = Get(item);
+            if (IsWeightless(item))
+            {
+                int weightlessAdded = Math.Min(amount, int.MaxValue - current);
+                if (weightlessAdded > 0)
+                    Set(item, current + weightlessAdded);
+                return weightlessAdded;
+            }
+
             int stackSize = GetStackSize(item);
             int availableSlots = Math.Max(0, MaxSlots - UsedSlots);
             int availableInExistingStack = current % stackSize == 0 ? 0 : stackSize - current % stackSize;
@@ -105,6 +113,9 @@ namespace OxygenInDecrease.Models
             int itemAmountAfterConsumption = Math.Max(
                 0,
                 Get(item) - (consumed.TryGetValue(item, out int itemCost) ? itemCost : 0));
+            if (IsWeightless(item))
+                return int.MaxValue - itemAmountAfterConsumption;
+
             int stackSize = GetStackSize(item);
             int freeInExistingStack = itemAmountAfterConsumption % stackSize == 0
                 ? 0
@@ -116,6 +127,9 @@ namespace OxygenInDecrease.Models
         public int GetAddCapacity(ResourceItem item)
         {
             int current = Get(item);
+            if (IsWeightless(item))
+                return int.MaxValue - current;
+
             int stackSize = GetStackSize(item);
             int freeSlots = Math.Max(0, MaxSlots - UsedSlots);
             int freeInCurrentStack = current % stackSize == 0 ? 0 : stackSize - current % stackSize;
@@ -128,6 +142,9 @@ namespace OxygenInDecrease.Models
             var slots = new List<InventorySlot?>(MaxSlots);
             foreach (var item in _items.OrderBy(pair => pair.Key))
             {
+                if (IsWeightless(item.Key))
+                    continue;
+
                 int remaining = item.Value;
                 int stackSize = GetStackSize(item.Key);
                 while (remaining > 0)
@@ -311,7 +328,7 @@ namespace OxygenInDecrease.Models
 
         /// <summary>Calcula cuántos slots ocupa una cantidad dada de un tipo de objeto.</summary>
         private static int GetSlotCount(ResourceItem item, int amount) =>
-            (amount + GetStackSize(item) - 1) / GetStackSize(item);
+            IsWeightless(item) ? 0 : (amount + GetStackSize(item) - 1) / GetStackSize(item);
 
         /// <summary>Devuelve el tamaño máximo de pila; armas, armaduras y mochilas no se apilan.</summary>
         private static int GetStackSize(ResourceItem item) =>
@@ -319,6 +336,10 @@ namespace OxygenInDecrease.Models
             item is ResourceItem.Backpack or ResourceItem.RusticBackpack
                 ? 1
                 : 5;
+
+        /// <summary>Indica qué munición se guarda sin ocupar capacidad de la mochila.</summary>
+        private static bool IsWeightless(ResourceItem item) =>
+            item is ResourceItem.Ammunition or ResourceItem.ShotgunShells;
 
         /// <summary>Consume todos los objetos solicitados solo si están disponibles.</summary>
         public bool TryConsume(IReadOnlyDictionary<ResourceItem, int> costs)

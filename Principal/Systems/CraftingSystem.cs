@@ -339,12 +339,6 @@ namespace OxygenInDecrease.Systems
             state.IsAtBase &&
             state.FurnitureLevels[BaseFurniture.CraftingTable] > 0 &&
             state.FurnitureLevels[BaseFurniture.CraftingTable] >= recipe.RequiredWorkshopLevel &&
-            (recipe.Output switch
-            {
-                ResourceItem.RusticBackpack => state.Inventory.BackpackLevel == 0,
-                ResourceItem.Backpack => state.Inventory.BackpackLevel == 2,
-                _ => true
-            }) &&
             recipe.Costs.All(cost => state.GetAvailableItemCount(cost.Key) >= cost.Value) &&
             state.CanAddAtBaseAfterConsuming(recipe.Output, GetOutputAmount(state, recipe), recipe.Costs);
 
